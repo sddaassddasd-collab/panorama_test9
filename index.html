@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Panorama Viewer</title>
+
+  <!-- Pannellum CDN -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.css">
+  <script src="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.js"></script>
+
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+                   Roboto, "Noto Sans TC", "Helvetica Neue", Arial, sans-serif;
+    }
+    .header {
+      position: fixed;
+      top: 12px; left: 50%; transform: translateX(-50%);
+      background: rgba(15, 23, 42, .6);
+      padding: 8px 12px; border-radius: 12px;
+      backdrop-filter: blur(6px);
+      z-index: 20; font-size: 14px;
+    }
+    #panorama { position: absolute; inset: 0; }
+    .credit {
+      position: fixed; right: 12px; bottom: 12px; font-size: 12px; opacity: .7;
+      z-index: 10;
+    }
+    .btn {
+      position: fixed;
+      bottom: 60px; right: 12px;
+      padding: 8px 12px;
+      background: rgba(30, 41, 59, .8);
+      border-radius: 8px;
+      color: #fff; cursor: pointer; font-size: 14px; z-index: 20; border: none;
+    }
+    .btn:hover { background: rgba(59, 130, 246, .85); }
+
+    /* 狀態徽章 */
+    .badge {
+      position: fixed; left: 12px; bottom: 12px; z-index: 20;
+      font-size: 12px; opacity: .8;
+      background: rgba(15,23,42,.6); padding: 6px 8px; border-radius: 10px;
+      border: 1px solid rgba(148,163,184,.25);
+    }
+    .badge[hidden]{ display:none; }
+
+    /* 預覽卡片 */
+    .preview {
+      position: fixed; right: 12px; bottom: 120px; z-index: 30;
+      width: 260px;
+      background: rgba(15, 23, 42, .95);
+      border: 1px solid rgba(148, 163, 184, .25);
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(0,0,0,.35);
+      display: none;
+      overflow: hidden;
+      backdrop-filter: blur(6px);
+    }
+    .preview-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 10px; font-size: 13px; border-bottom: 1px solid rgba(148,163,184,.2);
+    }
+    .preview-body { padding: 10px; }
+    .preview-img {
+      width: 100%; aspect-ratio: 16 / 9; object-fit: cover;
+      border-radius: 10px;
+      background: #111827;
+    }
+    .preview-actions { display: flex; gap: 8px; padding: 10px; }
+    .btn-ghost, .btn-primary {
+      flex: 1; padding: 8px 10px; font-size: 13px; border-radius: 10px; cursor: pointer; border: none;
+    }
+    .btn-ghost { background: rgba(30,41,59,.7); color: #e5e7eb; }
+    .btn-ghost:hover { background: rgba(51,65,85,.85); }
+    .btn-primary { background: rgba(59,130,246,.9); color: white; text-align:center; text-decoration:none; display:inline-block; }
+    .btn-primary:hover { background: rgba(37,99,235,.95); }
+
+    .close-x {
+      appearance: none; border: none; background: transparent; color: #94a3b8;
+      font-size: 18px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px;
+    }
+    .close-x:hover { background: rgba(148,163,184,.15); color: #e2e8f0; }
+  </style>
+</head>
+<body>
+  <div class="header">拖曳旋轉、滑輪縮放｜若無法顯示，請確認圖片為 2:1 equirectangular（同源/CORS）</div>
+  <div id="panorama"></div>
+  <div class="credit">Powered by pannellum</div>
+  <div class="badge" id="statusBadge" hidden>載入中…</div>
+  <button class="btn" id="captureBtn">📷 拍照</button>
+
+  <!-- 預覽卡片 -->
+  <div class="preview" id="previewCard" aria-live="polite">
+    <div class="preview-header">
+      <div>拍照預覽</div>
+      <button class="close-x" id="closePreview" title="關閉">✕</button>
+    </div>
+    <div class="preview-body">
+      <img id="previewImg" class="preview-img" alt="擷取預覽">
+    </div>
+    <div class="preview-actions">
+      <button class="btn-ghost" id="retakeBtn">關閉</button>
+      <a class="btn-primary" id="downloadBtn" download>下載</a>
+    </div>
+  </div>
+
+  <script>
+    // ====== 可選：toBlob 後備（Safari 等） ======
+    function canvasToBlob(canvas, type = 'image/png', quality) {
+      return new Promise((resolve) => {
+        if (canvas.toBlob) {
+          canvas.toBlob((b) => resolve(b), type, quality);
+        } else {
+          // 後備：dataURL -> Blob
+          const dataURL = canvas.toDataURL(type, quality);
+          const byteString = atob(dataURL.split(',')[1]);
+          const mimeString = dataURL.split(',')[0].split(':')[1].split(';')[0];
+          const ab = new ArrayBuffer(byteString.length);
+          const ia = new Uint8Array(ab);
+          for (let i = 0; i < byteString.length; i++) ia[i] = byteString.charCodeAt(i);
+          resolve(new Blob([ab], { type: mimeString }));
+        }
+      });
+    }
+
+    function revokeIfUrl(str) {
+      try { URL.revokeObjectURL(str); } catch (_) {}
+    }
+
+    // ====== 全景來源（確保與本頁同源；如走 CDN，需允許 CORS） ======
+    const imageUrl = 'panorama_mei.jpg';
+    // 若你的圖放在可控的伺服器，並且要跨網域載入，可在 pannellum 設定中嘗試：
+    // const crossOrigin = 'anonymous'; // 需伺服器回應 Access-Control-Allow-Origin
+
+    // ====== 初始化 Pannellum ======
+    const viewer = pannellum.viewer('panorama', {
+      type: 'equirectangular',
+      panorama: imageUrl,
+      // crossOrigin, // 若上面設定了 crossOrigin，可解除這行註解
+      autoLoad: true,
+      autoRotate: 0,
+      showZoomCtrl: true,
+      showFullscreenCtrl: true,
+      compass: false,
+      hfov: 100,
+      minHfov: 50,
+      maxHfov: 120,
+      pitch: 0,
+      yaw: 0,
+      backgroundColor: [15, 23, 42],
+      hotSpotDebug: false
+    });
+
+    // ====== DOM ======
+    const captureBtn  = document.getElementById('captureBtn');
+    const previewCard = document.getElementById('previewCard');
+    const previewImg  = document.getElementById('previewImg');
+    const closeBtn    = document.getElementById('closePreview');
+    const retakeBtn   = document.getElementById('retakeBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const statusBadge = document.getElementById('statusBadge');
+
+    // 目前預覽使用的 URL（Object URL 或 dataURL）
+    let currentUrl = null;
+
+    function setBadge(text, show = true) {
+      if (!statusBadge) return;
+      statusBadge.textContent = text;
+      statusBadge.hidden = !show;
+    }
+
+    function showPreviewWithBlob(blob) {
+      if (currentUrl && currentUrl.startsWith('blob:')) revokeIfUrl(currentUrl);
+      currentUrl = URL.createObjectURL(blob);
+
+      previewImg.src = currentUrl;
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      downloadBtn.href = currentUrl;
+      downloadBtn.download = `panorama_capture_${ts}.png`;
+      previewCard.style.display = 'block';
+    }
+
+    function hidePreview() {
+      previewCard.style.display = 'none';
+      if (currentUrl && currentUrl.startsWith('blob:')) revokeIfUrl(currentUrl);
+      currentUrl = null;
+      previewImg.removeAttribute('src');
+      downloadBtn.removeAttribute('href');
+    }
+
+    // ====== CORS 汙染偵測：讀取 1x1 像素，若拋錯代表被保護（tainted） ======
+    function isCanvasTainted(gl) {
+      try {
+        const pixels = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return false;
+      } catch (e) {
+        return true;
+      }
+    }
+
+    // ====== 拍照（先顯示縮圖；不自動下載） ======
+    captureBtn.addEventListener('click', async () => {
+      try {
+        setBadge('擷取中…', true);
+
+        const renderer = viewer.getRenderer();
+        if (!renderer || !renderer.getCanvas) {
+          setBadge('', false);
+          alert('拍照失敗：無法取得 Pannellum renderer 或 canvas。');
+          return;
+        }
+
+        const canvas = renderer.getCanvas();
+        if (!canvas) {
+          setBadge('', false);
+          alert('拍照失敗：Canvas 不存在。');
+          return;
+        }
+
+        // CORS 汙染檢查
+        const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        if (gl && isCanvasTainted(gl)) {
+          setBadge('', false);
+          alert('拍照失敗：Canvas 因跨網域(CORS)被保護。請確保圖片與本頁同網域/同 repo，或伺服器正確設定 Access-Control-Allow-Origin 並使用 crossOrigin="anonymous"。');
+          return;
+        }
+
+        const blob = await canvasToBlob(canvas, 'image/png');
+        if (!blob) {
+          setBadge('', false);
+          alert('拍照失敗：無法取得影像資料（可能是瀏覽器限制或 CORS）。');
+          return;
+        }
+
+        showPreviewWithBlob(blob);
+        setBadge('已擷取', true);
+        setTimeout(() => setBadge('', false), 800);
+      } catch (err) {
+        setBadge('', false);
+        alert('拍照失敗：' + (err && err.message ? err.message : err));
+      }
+    });
+
+    // 關閉（不下載，繼續拍）
+    closeBtn.addEventListener('click', hidePreview);
+    retakeBtn.addEventListener('click', hidePreview);
+    // 下載按鈕為 <a>，已在 showPreviewWithBlob 設定 href/filename
+  </script>
+</body>
+</html>
